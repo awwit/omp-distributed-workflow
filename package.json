@@ -1,0 +1,23 @@
+{
+  "name": "omp-distributed-workflow",
+  "version": "0.1.0",
+  "description": "Staged implementation, independent review, verification, and publication workflows for omp.",
+  "type": "module",
+  "license": "GPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/awwit/omp-distributed-workflow.git"
+  },
+  "files": [
+    "index.ts",
+    "core.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test tests/core.test.ts tests/adapter.test.mjs"
+  },
+  "omp": {
+    "extensions": ["./index.ts"]
+  }
+}

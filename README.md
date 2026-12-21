@@ -2,9 +2,23 @@
 
 A staged workflow for implementation, independent review, local verification, test development, and optional publication. An extension background job runs stages in native subagents containing the original task, repository baseline, stage instructions, and structured handoff. Review corrections continue the responsible worker's conversation; other stages start with fresh context. Stages do not execute in the main model's conversation, and the extension does not filter or replace that conversation.
 
+## Installation
+
+This extension lives in its own repository. Clone it anywhere and link it into omp:
+
+```sh
+git clone https://github.com/awwit/omp-distributed-workflow.git
+cd omp-distributed-workflow
+omp plugin link .
+```
+
+The link uses this checkout, so keep it in place. Restart omp after linking to load `/workflow`. No `npm install` or build step is required: `package.json` declares `index.ts` as the extension entry point, and omp loads the TypeScript source directly.
+
+For a single session without installing, run `omp --extension /absolute/path/to/omp-distributed-workflow` from the repository you want to change.
+
 ## Start and control
 
-This folder is installed in `~/.omp/agent/extensions/workflow/` and is discovered automatically. Restart omp to load `/workflow`. No package install is needed. Run commands in the repository you want to change:
+Start omp in the repository you want to change, not necessarily this extension's checkout. Run these commands in the omp UI:
 
 ```text
 /workflow start Implement keyboard navigation for the results panel
@@ -95,10 +109,16 @@ Fresh native subagents are not a security sandbox. Review and verification stage
 
 ## Core tests
 
-No runtime npm dependencies are required. With Node.js 24 native TypeScript type stripping:
+No runtime npm dependencies are required. From this repository's root, with Node.js 24 native TypeScript type stripping:
 
 ```sh
-node --test workflow/tests/core.test.ts workflow/tests/adapter.test.mjs
+npm test
+```
+
+Or run the tests directly:
+
+```sh
+node --test tests/core.test.ts tests/adapter.test.mjs
 ```
 
 The tests exercise the workflow core and orchestration through a deterministic host seam. They do not invoke git, contact a model, publish remotely, or claim to create real PRs/MRs.
