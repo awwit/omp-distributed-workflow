@@ -118,7 +118,7 @@ npm test
 Or run the tests directly:
 
 ```sh
-node --test tests/core.test.ts tests/adapter.test.mjs
+node --test tests/core.test.ts tests/adapter.test.ts
 ```
 
 The tests exercise the workflow core and orchestration through a deterministic host seam. They do not invoke git, contact a model, publish remotely, or claim to create real PRs/MRs.
