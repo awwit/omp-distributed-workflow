@@ -156,7 +156,10 @@ for (const stage of STAGES) {
           : "implement",
       );
       assert.equal(next.status, "running");
-      assert.equal(next.retries, 1);
+      assert.equal(
+        next.retries,
+        stage === "review" || stage === "test-review" ? 0 : 1,
+      );
     }
     assert.deepEqual(next.history.at(-1), { stage, report: failure });
   });
@@ -247,11 +250,7 @@ test("review change classification is validated and persisted worker references 
       );
       assert.equal(
         next.continuation?.id,
-        change === "functionality"
-          ? undefined
-          : stage === "review"
-            ? "implementation-agent"
-            : "test-agent",
+        stage === "review" ? "implementation-agent" : "test-agent",
       );
       assert.equal(isWorkflowState(JSON.parse(JSON.stringify(next))), true);
     }
@@ -269,7 +268,11 @@ test("review change classification is validated and persisted worker references 
     { workers: [] },
     { workers: { implement: { id: "", stage: "implement" } } },
     { workers: { tests: { id: "agent", stage: "review" } } },
+    { workers: { review: { id: "agent", stage: "implement" } } },
+    { workers: { "test-review": { id: "", stage: "test-review" } } },
     { continuation: { id: "agent", stage: "tests" } },
+    { stage: "review", continuation: { id: "agent", stage: "implement" } },
+    { stage: "verify", continuation: { id: "agent", stage: "review" } },
   ])
     assert.equal(
       isWorkflowState(workflow(invalid as Partial<WorkflowState>)),
@@ -284,7 +287,13 @@ test("test repairs return to independent test review", function () {
   assert.equal(next.status, "running");
 });
 
-for (const stage of ["review", "test-review"] as const) {
+for (const stage of [
+  "implement",
+  "verify",
+  "tests",
+  "fix-tests",
+  "final-verify",
+] as const) {
   test(`${stage} exhausts its repair budget without losing the target repair stage`, function () {
     const state = workflow({ stage, retries: 1, maxRetries: 2 });
     const next = advance(
@@ -296,12 +305,139 @@ for (const stage of ["review", "test-review"] as const) {
     );
     assert.equal(next.retries, 2);
     assert.equal(next.status, "paused");
-    assert.equal(next.stage, stage === "review" ? "implement" : "fix-tests");
+    assert.equal(next.stage, stage === "fix-tests" ? "fix-tests" : "implement");
     assert.throws(function () {
       return validateReport(next, report(next));
     });
   });
 }
+
+test("review exchanges retain both peers beyond the repair budget and history window", function () {
+  for (const stage of ["review", "test-review"] as const) {
+    const target = stage === "review" ? "implement" : "fix-tests";
+    const reviewer = { id: `${stage}-agent`, stage };
+    const implementer = {
+      id: "implementation-agent",
+      stage: "implement" as const,
+    };
+    const tester = { id: "test-agent", stage: "tests" as const };
+    let state = workflow({
+      stage,
+      maxRetries: 1,
+      workers: { implement: implementer, tests: tester, [stage]: reviewer },
+    });
+    for (let round = 0; round < 15; round++) {
+      const feedback = `Finding ${round}`;
+      state = advance(
+        state,
+        report(state, { verdict: "fail", findings: [feedback] }),
+      );
+      assert.equal(state.stage, target);
+      assert.equal(state.status, "running");
+      assert.equal(state.retries, 0);
+      assert.deepEqual(
+        state.continuation,
+        stage === "review" ? implementer : tester,
+      );
+      assert.match(state.feedback, new RegExp(feedback));
+      const ready = `Ready for review: verified fix or counterargument ${round}`;
+      state = advance(state, report(state, { summary: ready }));
+      assert.equal(state.stage, stage);
+      assert.deepEqual(state.continuation, reviewer);
+      assert.match(state.feedback, new RegExp(ready));
+      assert.equal(isWorkflowState(JSON.parse(JSON.stringify(state))), true);
+    }
+    assert.equal(state.history.length, 12);
+    state = advance(state, report(state));
+    assert.equal(state.stage, stage === "review" ? "verify" : "final-verify");
+    assert.equal(state.continuation, undefined);
+  }
+});
+
+test("test review receives production replies after gate restarts and history eviction", function () {
+  for (const stage of ["test-review", "fix-tests"] as const) {
+    const reviewer = { id: "test-review-agent", stage: "test-review" as const };
+    let state = workflow({
+      stage,
+      workers: { "test-review": reviewer },
+    });
+    state = advance(
+      state,
+      report(state, {
+        verdict: "fail",
+        findings: ["Invalid input reaches the production handler"],
+        repair: "implementation",
+      }),
+    );
+    state = JSON.parse(JSON.stringify(state)) as WorkflowState;
+    assert.equal(isWorkflowState(state), true);
+
+    const response = report(state, {
+      summary:
+        "Ready for review: counterargument; caller validation rejects invalid input",
+      checks: ["node --test tests/input-validation.test.ts: passed"],
+      files: ["src/input-validation.ts"],
+    });
+    state = advance(state, response);
+
+    // Independent production objections must not overwrite the original reply.
+    for (let round = 0; round < 7; round++) {
+      state = advance(
+        state,
+        report(state, {
+          verdict: "fail",
+          findings: [`Unrelated production defect ${round}`],
+        }),
+      );
+      state = advance(
+        state,
+        report(state, { summary: `Ready for review: production fix ${round}` }),
+      );
+    }
+    assert.equal(
+      state.history.some((entry) => entry.report.summary === response.summary),
+      false,
+      "the reply must survive after its report leaves the history window",
+    );
+    state = JSON.parse(JSON.stringify(state)) as WorkflowState;
+    assert.equal(isWorkflowState(state), true);
+
+    for (const gate of ["review", "verify", "tests"]) {
+      assert.equal(state.stage, gate);
+      state = advance(state, report(state, { summary: `${gate} passed` }));
+    }
+    assert.equal(state.stage, "test-review");
+    assert.deepEqual(state.continuation, reviewer);
+    const match = stagePrompt(state).match(
+      /<workflow-data[^>]*>\s*([\s\S]*?)\s*<\/workflow-data>/,
+    );
+    assert.ok(match);
+    const data = JSON.parse(match[1]) as { feedback: string };
+    for (const evidence of [
+      "tests passed",
+      response.summary,
+      ...response.checks,
+      ...response.files,
+    ]) {
+      assert.ok(data.feedback.includes(evidence), `missing ${evidence}`);
+    }
+
+    state = advance(
+      state,
+      report(state, {
+        verdict: "fail",
+        findings: ["Add a missing boundary-case test"],
+        repair: "tests",
+      }),
+    );
+    state = advance(state, report(state));
+    assert.equal(state.stage, "test-review");
+    assert.ok(
+      !state.feedback.includes(response.summary),
+      "a delivered production reply must not leak into later test exchanges",
+    );
+  }
+});
 
 test("completed attempts cannot report in the next stage and inactive workflows reject reports", function () {
   const state = workflow();
@@ -487,6 +623,9 @@ test("restoration accepts serialized state and rejects malformed state and neste
     { ...state, maxRetries: 21 },
     { ...state, autoPublish: "false" },
     { ...state, feedback: [] },
+    { ...state, testReviewResponse: "" },
+    { ...state, testReviewResponse: 42 },
+    { ...state, testReviewResponse: {} },
     { ...state, history: {} },
     { ...state, history: [null] },
     { ...state, history: [{ stage: "unknown", report: report(state) }] },

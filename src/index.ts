@@ -94,7 +94,7 @@ const HELP = `/workflow start [--auto-publish] [task] — start from a clean Git
 /workflow cancel — stop without reverting files
 Inspect stage agents and their saved transcripts with /hub or /subagents.
 Configure workflow-<stage> in omp modelRoles. Unassigned roles use task/slow/commit.
-Default: five repair failures; explicit resume renews an exhausted budget.`;
+Review exchanges have no round limit. Other repair failures pause after five; explicit resume renews an exhausted budget.`;
 
 export default function workflow(pi: ExtensionAPI): void {
   let state: WorkflowState | undefined;
@@ -268,7 +268,7 @@ export default function workflow(pi: ExtensionAPI): void {
             name: `workflow-${continuation?.stage ?? snapshot.stage}`,
             description: `Workflow ${snapshot.stage}`,
             systemPrompt:
-              "Complete only your assigned workflow stage. Follow its safety boundaries and return an evidence-backed structured report using yield. Never delegate. Continue earlier work only when the coordinator explicitly sends review corrections.",
+              "Complete only your assigned workflow stage. Follow its safety boundaries and return an evidence-backed structured report using yield. Never delegate. Continue earlier work only when the coordinator explicitly sends a peer handoff for a follow-up turn.",
             model: [model],
             tools,
             spawns: [],
@@ -364,9 +364,12 @@ export default function workflow(pi: ExtensionAPI): void {
           if (
             snapshot.stage === "implement" ||
             snapshot.stage === "tests" ||
-            snapshot.stage === "fix-tests"
+            snapshot.stage === "fix-tests" ||
+            snapshot.stage === "review" ||
+            snapshot.stage === "test-review"
           ) {
-            const kind = snapshot.stage === "implement" ? "implement" : "tests";
+            const kind =
+              snapshot.stage === "fix-tests" ? "tests" : snapshot.stage;
 
             state = {
               ...state,
@@ -784,6 +787,12 @@ export default function workflow(pi: ExtensionAPI): void {
           attempt: randomUUID(),
           pauseReason: undefined,
           continuation: undefined,
+          workers: state.workers
+            ? {
+                implement: state.workers.implement,
+                tests: state.workers.tests,
+              }
+            : undefined,
           retries: state.retries >= state.maxRetries ? 0 : state.retries,
           feedback: rest
             ? `${state.feedback}\nOperator feedback: ${rest}`.slice(-16000)

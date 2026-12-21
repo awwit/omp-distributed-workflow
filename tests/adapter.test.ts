@@ -546,7 +546,7 @@ test("test-review and fix-tests failures automatically route both repair kinds",
   }
 });
 
-test("review corrections reuse responsible workers while functionality uses clean context", async function () {
+test("review exchanges retain both peers for corrections and functionality", async function () {
   for (const review of ["review", "test-review"]) {
     for (const change of ["correction", "functionality"]) {
       for (const repair of review === "review"
@@ -555,6 +555,21 @@ test("review corrections reuse responsible workers while functionality uses clea
         let failures = 0;
         const h = await start({
           result: function ({ data, report, result }) {
+            if (
+              review === "test-review" &&
+              repair === "implementation" &&
+              failures > 0
+            ) {
+              const reply = `Ready for review: counterargument ${failures}; caller validation excludes invalid input`;
+              if (data.stage === "implement") {
+                report.summary = reply;
+              } else if (data.stage === "test-review") {
+                assert.ok(
+                  data.feedback.includes(reply),
+                  "the test reviewer receives the implementer's response through the intervening gates",
+                );
+              }
+            }
             if (data.stage === review && failures < 2) {
               failures++;
               report.verdict = "fail";
@@ -580,8 +595,8 @@ test("review corrections reuse responsible workers while functionality uses clea
               return call.id;
             }),
           ).size,
-          3,
-          "reviewers always start independently",
+          1,
+          "follow-up reviews retain the independent reviewer's conversation",
         );
         for (const [index, call] of h.calls.entries()) {
           const data = taskData(call.task);
@@ -597,8 +612,8 @@ test("review corrections reuse responsible workers while functionality uses clea
               : stage === "tests" || stage === "fix-tests";
           });
           assert.ok(previous);
-          assert.equal(Boolean(call.followUp), change === "correction");
-          assert.equal(call.id === previous.id, change === "correction");
+          assert.equal(call.followUp, true);
+          assert.equal(call.id, previous.id);
           assert.notEqual(
             data.attempt,
             taskData(previous.task).attempt,
@@ -611,34 +626,156 @@ test("review corrections reuse responsible workers while functionality uses clea
   }
 });
 
-test("explicit resume starts fresh after a correction exhausts the repair budget", async function () {
-  let failures = 0;
+test("reviewers receive ready replies and counterarguments through unlimited follow-up turns", async function () {
+  for (const stage of ["review", "test-review"]) {
+    let objections = 0;
+    let responses = 0;
+    const h = await start({
+      result: function ({ data, report, result, runOptions }) {
+        if (data.stage === stage) {
+          if (objections > 0) {
+            assert.equal(runOptions.followUp, true);
+            assert.ok(
+              data.feedback.includes(
+                `Ready for review: ${responses % 2 ? "fixed" : "counterargument"} ${responses}`,
+              ),
+              "the retained reviewer receives the worker's latest response",
+            );
+          }
+          if (objections < 8) {
+            report.verdict = "fail";
+            report.findings = [`Objection ${++objections}`];
+          }
+        } else if (
+          data.stage === (stage === "review" ? "implement" : "fix-tests") &&
+          data.feedback.includes("Objection")
+        ) {
+          assert.equal(runOptions.followUp, true);
+          assert.ok(data.feedback.includes(`Objection ${objections}`));
+          responses++;
+          report.summary = `Ready for review: ${responses % 2 ? "fixed" : "counterargument"} ${responses}`;
+        }
+        return result;
+      },
+    });
+    await h.drive();
+    assert.equal(objections, 8);
+    assert.equal(responses, 8);
+    assert.equal(h.latest()?.status, "awaiting-publish");
+    assert.equal(h.latest()?.retries, 0);
+    const reviews = h.calls.filter(
+      (call) => taskData(call.task).stage === stage,
+    );
+    assert.equal(reviews.length, 9);
+    assert.equal(new Set(reviews.map((call) => call.id)).size, 1);
+    assert.equal(reviews[0].followUp, undefined);
+    assert.equal(
+      new Set(reviews.map((call) => taskData(call.task).attempt)).size,
+      9,
+    );
+    assert.equal(h.jobs.length, 1);
+  }
+});
+
+test("the reviewer is not instantiated until the implementer finishes", async function () {
+  const entered = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<void>();
+  const h = await start({
+    result: async function ({ data, result }) {
+      if (data.stage === "implement") {
+        entered.resolve();
+        await ready.promise;
+      }
+      return result;
+    },
+  });
+  const running = h.drive();
+  await entered.promise;
+  assert.deepEqual(
+    h.calls.map((call) => taskData(call.task).stage),
+    ["implement"],
+  );
+  ready.resolve();
+  await running;
+  assert.equal(taskData(h.calls[1].task).stage, "review");
+  assert.equal(h.latest()?.status, "awaiting-publish");
+});
+
+test("a failed reviewer continuation pauses without substituting a fresh reviewer", async function () {
+  for (const failure of ["exception", "stale", "invalid"]) {
+    let reviews = 0;
+    const h = await start({
+      result: function ({ data, report, result }) {
+        if (data.stage === "review") {
+          if (reviews++ === 0) {
+            report.verdict = "fail";
+            report.findings = ["Repair this defect"];
+          } else if (failure === "exception") {
+            throw new Error("Cannot reopen reviewer");
+          } else if (failure === "stale") {
+            report.attempt = "old-attempt";
+          } else {
+            return { ...result, structuredOutput: undefined };
+          }
+        }
+        return result;
+      },
+    });
+    await h.drive();
+    assert.equal(h.latest()?.status, "paused");
+    assert.equal(h.latest()?.stage, "review");
+    assert.equal(h.latest()?.history.length, 3);
+    const calls = h.calls.filter(
+      (call) => taskData(call.task).stage === "review",
+    );
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].followUp, true);
+    assert.equal(calls[0].id, calls[1].id);
+  }
+});
+
+test("explicit resume starts fresh after a paused review exchange", async function () {
+  let reviews = 0;
+  let blocked = false;
   const h = await start({
     result: function ({ data, report, result }) {
-      if (data.stage === "review" && failures++ < 5) {
+      if (data.stage === "review" && reviews++ === 0) {
         report.verdict = "fail";
         report.findings = ["Correction still needed"];
-        report.change = "correction";
+      } else if (
+        data.stage === "implement" &&
+        data.feedback.includes("Correction") &&
+        !blocked
+      ) {
+        blocked = true;
+        report.verdict = "blocked";
+        report.summary = "Required local tool unavailable";
       }
       return result;
     },
   });
   await h.drive();
   assert.equal(h.latest()?.status, "paused");
-  assert.ok(h.latest()?.continuation);
   const restored = structuredClone(h.latest());
-  assert.ok(restored?.continuation);
+  assert.ok(restored?.workers?.review);
+  assert.ok(restored.workers.implement);
   await h.emit("session_start");
   assert.deepEqual(
     h.latest()?.workers,
     restored.workers,
-    "worker references survive restoration",
+    "peer references survive restoration",
   );
   await h.command("resume");
   const offset = h.calls.length;
   await h.drive();
   assert.equal(h.calls[offset].followUp, undefined);
-  assert.notEqual(h.calls[offset].id, restored.continuation.id);
+  assert.notEqual(h.calls[offset].id, restored.workers.implement.id);
+  const review = h.calls
+    .slice(offset)
+    .find((call) => taskData(call.task).stage === "review");
+  assert.ok(review);
+  assert.equal(review.followUp, undefined);
+  assert.notEqual(review.id, restored.workers.review.id);
   assert.equal(h.latest()?.status, "awaiting-publish");
 });
 
@@ -929,30 +1066,38 @@ test("subprocess failure or invalid native structured output never advances", as
   }
 });
 
-test("pause and cancel abort native work and discard a late successful result", async function () {
+test("pause and cancel abort initial work or reviewer follow-ups and discard late results", async function () {
   for (const command of ["pause", "cancel"]) {
-    const entered = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const h = await start({
-      result: async function ({ result }) {
-        entered.resolve();
-        await release.promise;
-        return result;
-      },
-    });
-    const running = h.drive();
-    await entered.promise;
-    await h.command(command);
-    assert.ok(h.cancellations.includes(h.jobs[0].id));
-    assert.equal(h.jobs[0].controller.signal.aborted, true);
-    release.resolve();
-    await running;
-    assert.equal(
-      h.latest()?.status,
-      command === "pause" ? "paused" : "cancelled",
-    );
-    assert.equal(h.latest()?.history.length, 0);
-    assert.equal(h.calls.length, 1);
+    for (const followUp of [false, true]) {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let reviews = 0;
+      const h = await start({
+        result: async function ({ data, result, report }) {
+          if (!followUp || (data.stage === "review" && reviews++ > 0)) {
+            entered.resolve();
+            await release.promise;
+          } else if (data.stage === "review") {
+            report.verdict = "fail";
+            report.findings = ["Correction needed"];
+          }
+          return result;
+        },
+      });
+      const running = h.drive();
+      await entered.promise;
+      await h.command(command);
+      assert.ok(h.cancellations.includes(h.jobs[0].id));
+      assert.equal(h.jobs[0].controller.signal.aborted, true);
+      release.resolve();
+      await running;
+      assert.equal(
+        h.latest()?.status,
+        command === "pause" ? "paused" : "cancelled",
+      );
+      assert.equal(h.latest()?.history.length, followUp ? 3 : 0);
+      assert.equal(h.calls.length, followUp ? 4 : 1);
+    }
   }
 });
 
