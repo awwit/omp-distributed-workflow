@@ -1,11 +1,21 @@
 import { randomUUID } from "node:crypto";
 
 export const STATE_TYPE = "local.omp.workflow.state.v1";
+
 export const STAGES = [
-  "implement", "review", "verify", "tests", "test-review", "fix-tests", "final-verify", "publish",
+  "implement",
+  "review",
+  "verify",
+  "tests",
+  "test-review",
+  "fix-tests",
+  "final-verify",
+  "publish",
 ] as const;
-export type Stage = typeof STAGES[number];
-export type Report = {
+
+export type Stage = (typeof STAGES)[number];
+
+export interface Report {
   attempt: string;
   verdict: "pass" | "fail" | "blocked";
   summary: string;
@@ -15,9 +25,14 @@ export type Report = {
   prUrl?: string;
   repair?: "implementation" | "tests" | null;
   change?: "correction" | "functionality" | null;
-};
-type Worker = { id: string; stage: "implement" | "tests" | "fix-tests" };
-export type WorkflowState = {
+}
+
+interface Worker {
+  id: string;
+  stage: "implement" | "tests" | "fix-tests";
+}
+
+export interface WorkflowState {
   version: 1;
   id: string;
   task: string;
@@ -35,7 +50,7 @@ export type WorkflowState = {
   pauseReason?: string;
   workers?: { implement?: Worker; tests?: Worker };
   continuation?: Worker;
-};
+}
 
 const EVIDENCE_STAGES: Partial<Record<Stage, true>> = {
   verify: true,
@@ -43,6 +58,7 @@ const EVIDENCE_STAGES: Partial<Record<Stage, true>> = {
   "fix-tests": true,
   "final-verify": true,
 };
+
 const NEXT_STAGE: Record<Stage, Stage> = {
   implement: "review",
   review: "verify",
@@ -59,87 +75,158 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 function text(value: unknown, maximum = Infinity): value is string {
-  return typeof value === "string" && value.length <= maximum && value.trim().length > 0;
+  return (
+    typeof value === "string" &&
+    value.length <= maximum &&
+    value.trim().length > 0
+  );
 }
 
 function stage(value: unknown): value is Stage {
-  return typeof value === "string" && (STAGES as readonly string[]).includes(value);
+  return (
+    typeof value === "string" && (STAGES as readonly string[]).includes(value)
+  );
 }
 
 function stringList(value: unknown): value is string[] {
-  if (!Array.isArray(value) || value.length > 40) return false;
-  for (let index = 0; index < value.length; index++) {
-    if (!text(value[index], 2000)) return false;
+  if (!Array.isArray(value) || value.length > 40) {
+    return false;
   }
+
+  for (let index = 0; index < value.length; ++index) {
+    if (!text(value[index], 2000)) {
+      return false;
+    }
+  }
+
   return true;
 }
 
 function publicationUrl(value: unknown): boolean {
-  if (!text(value) || /\s/.test(value)) return false;
+  if (!text(value) || /\s/.test(value)) {
+    return false;
+  }
+
   try {
     const url = new URL(value);
-    return url.protocol === "https:" && url.hostname.length > 0 &&
-      url.username === "" && url.password === "" &&
-      /\/(?:pull\/[1-9]\d*|-\/merge_requests\/[1-9]\d*)(?:\/|$)/.test(url.pathname);
+
+    return (
+      url.protocol === "https:" &&
+      url.hostname.length > 0 &&
+      url.username === "" &&
+      url.password === "" &&
+      /\/(?:pull\/[1-9]\d*|-\/merge_requests\/[1-9]\d*)(?:\/|$)/.test(
+        url.pathname,
+      )
+    );
   } catch {
     return false;
   }
 }
 
-function reportError(value: unknown, reportStage: Stage): string | undefined {
-  if (!record(value)) return "Report must be an object.";
-  if (!text(value.attempt)) return "Report attempt must be a nonempty string.";
-  if (value.verdict !== "pass" && value.verdict !== "fail" && value.verdict !== "blocked") {
+function reportError(value: unknown, reportStage: Stage): string {
+  if (!record(value)) {
+    return "Report must be an object.";
+  }
+
+  if (!text(value.attempt)) {
+    return "Report attempt must be a nonempty string.";
+  }
+
+  if (
+    value.verdict !== "pass" &&
+    value.verdict !== "fail" &&
+    value.verdict !== "blocked"
+  ) {
     return "Report verdict must be pass, fail, or blocked.";
   }
-  if (!text(value.summary, 4000)) return "Report summary must contain 1..4000 characters.";
+
+  if (!text(value.summary, 4000)) {
+    return "Report summary must contain 1..4000 characters.";
+  }
+
   for (const field of ["findings", "checks", "files"] as const) {
     if (!stringList(value[field])) {
       return `Report ${field} must contain at most 40 nonempty strings of at most 2000 characters each.`;
     }
   }
+
   if (value.prUrl !== undefined && typeof value.prUrl !== "string") {
     return "Report prUrl must be a string when supplied.";
   }
-  if (value.repair !== undefined && value.repair !== null && (
-    (value.repair !== "implementation" && value.repair !== "tests") ||
-    value.verdict !== "fail" || (reportStage !== "test-review" && reportStage !== "fix-tests")
-  )) return "repair is allowed only on failing test-review/fix-tests reports and must be implementation or tests.";
-  if (value.change !== undefined && value.change !== null && (
-    (value.change !== "correction" && value.change !== "functionality") ||
-    value.verdict !== "fail" || (reportStage !== "review" && reportStage !== "test-review")
-  )) return "change is allowed only on failing review/test-review reports and must be correction or functionality.";
+
+  if (
+    value.repair !== undefined &&
+    value.repair !== null &&
+    ((value.repair !== "implementation" && value.repair !== "tests") ||
+      value.verdict !== "fail" ||
+      (reportStage !== "test-review" && reportStage !== "fix-tests"))
+  ) {
+    return "repair is allowed only on failing test-review/fix-tests reports and must be implementation or tests.";
+  }
+
+  if (
+    value.change !== undefined &&
+    value.change !== null &&
+    ((value.change !== "correction" && value.change !== "functionality") ||
+      value.verdict !== "fail" ||
+      (reportStage !== "review" && reportStage !== "test-review"))
+  ) {
+    return "change is allowed only on failing review/test-review reports and must be correction or functionality.";
+  }
+
   const findings = value.findings as string[];
   const checks = value.checks as string[];
+
   if (value.verdict === "pass") {
-    if (findings.length !== 0) return "A passing report must have no findings.";
+    if (findings.length !== 0) {
+      return "A passing report must have no findings.";
+    }
+
     if (EVIDENCE_STAGES[reportStage] && checks.length === 0) {
       return "A passing verification or test report requires actual checks.";
     }
+
     if (reportStage === "publish" && !publicationUrl(value.prUrl)) {
       return "Passing publication requires an HTTPS PR/MR URL without credentials and with /pull/<n> or /-/merge_requests/<n>.";
     }
   }
+
   if (value.verdict === "fail" && findings.length === 0) {
     return "A failing report must include at least one finding.";
   }
-  return undefined;
+
+  return "";
 }
 
 export function createWorkflow(
-  input: Pick<WorkflowState, "task" | "cwd" | "baseCommit" | "originalBranch" | "autoPublish"> & {
+  input: Pick<
+    WorkflowState,
+    "task" | "cwd" | "baseCommit" | "originalBranch" | "autoPublish"
+  > & {
     maxRetries?: number;
   },
 ): WorkflowState {
-  if (!record(input)) throw new Error("Workflow input must be an object.");
-  for (const key of ["task", "cwd", "baseCommit", "originalBranch"] as const) {
-    if (!text(input[key])) throw new Error(`Workflow ${key} must be a nonempty string.`);
+  if (!record(input)) {
+    throw new Error("Workflow input must be an object.");
   }
-  if (typeof input.autoPublish !== "boolean") throw new Error("autoPublish must be a boolean.");
+
+  for (const key of ["task", "cwd", "baseCommit", "originalBranch"] as const) {
+    if (!text(input[key])) {
+      throw new Error(`Workflow ${key} must be a nonempty string.`);
+    }
+  }
+
+  if (typeof input.autoPublish !== "boolean") {
+    throw new Error("autoPublish must be a boolean.");
+  }
+
   const maxRetries = input.maxRetries === undefined ? 5 : input.maxRetries;
+
   if (!Number.isInteger(maxRetries) || maxRetries < 1 || maxRetries > 20) {
     throw new Error("maxRetries must be an integer from 1 to 20.");
   }
+
   return {
     version: 1,
     id: randomUUID(),
@@ -159,11 +246,23 @@ export function createWorkflow(
 }
 
 export function validateReport(state: WorkflowState, report: Report): void {
-  if (state.status !== "running") throw new Error("Workflow is not running.");
-  if (!stage(state.stage)) throw new Error("Unknown workflow stage.");
+  if (state.status !== "running") {
+    throw new Error("Workflow is not running.");
+  }
+
+  if (!stage(state.stage)) {
+    throw new Error("Unknown workflow stage.");
+  }
+
   const error = reportError(report, state.stage);
-  if (error) throw new Error(error);
-  if (report.attempt !== state.attempt) throw new Error("Report attempt does not match the current attempt.");
+
+  if (error) {
+    throw new Error(error);
+  }
+
+  if (report.attempt !== state.attempt) {
+    throw new Error("Report attempt does not match the current attempt.");
+  }
 }
 
 function snapshotReport(report: Report): Report {
@@ -187,19 +286,25 @@ function reportFeedback(report: Report): string {
 
 export function advance(state: WorkflowState, report: Report): WorkflowState {
   validateReport(state, report);
+
   const next: WorkflowState = {
     ...state,
     pauseReason: undefined,
     continuation: undefined,
     attempt: randomUUID(),
     feedback: reportFeedback(report),
-    history: [...state.history.slice(-11), { stage: state.stage, report: snapshotReport(report) }],
+    history: [
+      ...state.history.slice(-11),
+      { stage: state.stage, report: snapshotReport(report) },
+    ],
   };
+
   if (report.verdict === "blocked") {
     next.status = "paused";
     next.pauseReason = `Blocked: ${report.summary}`;
   } else if (report.verdict === "pass") {
     next.stage = NEXT_STAGE[state.stage];
+
     if (state.stage === "publish") {
       next.status = "done";
     } else if (state.stage === "final-verify" && !state.autoPublish) {
@@ -211,33 +316,63 @@ export function advance(state: WorkflowState, report: Report): WorkflowState {
     next.status = "paused";
     next.pauseReason = `Publication failed; explicit intervention is required before retrying: ${report.summary}`;
   } else {
-    next.stage = (state.stage === "test-review" || state.stage === "fix-tests") && report.repair !== "implementation"
-      ? "fix-tests" : "implement";
-    if ((state.stage === "review" || state.stage === "test-review") && report.change !== "functionality") {
-      next.continuation = state.workers?.[next.stage === "implement" ? "implement" : "tests"];
+    next.stage =
+      (state.stage === "test-review" || state.stage === "fix-tests") &&
+      report.repair !== "implementation"
+        ? "fix-tests"
+        : "implement";
+    if (
+      (state.stage === "review" || state.stage === "test-review") &&
+      report.change !== "functionality"
+    ) {
+      next.continuation =
+        state.workers?.[next.stage === "implement" ? "implement" : "tests"];
     }
+
     next.retries = state.retries + 1;
     next.status = next.retries >= state.maxRetries ? "paused" : "running";
+
     if (next.status === "paused") {
       next.pauseReason = `Repair retry budget exhausted (${next.retries}/${state.maxRetries}): ${report.summary}`;
     }
   }
+
   return next;
 }
 
 function worker(value: unknown, kind?: "implement" | "tests"): value is Worker {
-  return record(value) && text(value.id) &&
-    (kind === "implement" ? value.stage === "implement"
-      : kind === "tests" ? value.stage === "tests" || value.stage === "fix-tests"
-      : value.stage === "implement" || value.stage === "tests" || value.stage === "fix-tests");
+  return (
+    record(value) &&
+    text(value.id) &&
+    (kind === "implement"
+      ? value.stage === "implement"
+      : kind === "tests"
+        ? value.stage === "tests" || value.stage === "fix-tests"
+        : value.stage === "implement" ||
+          value.stage === "tests" ||
+          value.stage === "fix-tests")
+  );
 }
 
 export function isWorkflowState(value: unknown): value is WorkflowState {
   try {
-    if (!record(value) || value.version !== 1 || !stage(value.stage)) return false;
-    for (const key of ["id", "task", "cwd", "baseCommit", "originalBranch", "attempt"] as const) {
-      if (!text(value[key])) return false;
+    if (!record(value) || value.version !== 1 || !stage(value.stage)) {
+      return false;
     }
+
+    for (const key of [
+      "id",
+      "task",
+      "cwd",
+      "baseCommit",
+      "originalBranch",
+      "attempt",
+    ] as const) {
+      if (!text(value[key])) {
+        return false;
+      }
+    }
+
     switch (value.status as string) {
       case "running":
       case "paused":
@@ -248,27 +383,82 @@ export function isWorkflowState(value: unknown): value is WorkflowState {
       default:
         return false;
     }
-    if ((value.status === "awaiting-publish" || value.status === "done") && value.stage !== "publish") return false;
-    if (!Number.isInteger(value.maxRetries) || (value.maxRetries as number) < 1 || (value.maxRetries as number) > 20) {
+
+    if (
+      (value.status === "awaiting-publish" || value.status === "done") &&
+      value.stage !== "publish"
+    ) {
       return false;
     }
-    if (!Number.isInteger(value.retries) || (value.retries as number) < 0 ||
-      (value.retries as number) > (value.maxRetries as number)) return false;
-    if (typeof value.autoPublish !== "boolean" || typeof value.feedback !== "string") return false;
-    if (value.pauseReason !== undefined && !text(value.pauseReason)) return false;
+
+    if (
+      !Number.isInteger(value.maxRetries) ||
+      (value.maxRetries as number) < 1 ||
+      (value.maxRetries as number) > 20
+    ) {
+      return false;
+    }
+
+    if (
+      !Number.isInteger(value.retries) ||
+      (value.retries as number) < 0 ||
+      (value.retries as number) > (value.maxRetries as number)
+    ) {
+      return false;
+    }
+
+    if (
+      typeof value.autoPublish !== "boolean" ||
+      typeof value.feedback !== "string"
+    ) {
+      return false;
+    }
+
+    if (value.pauseReason !== undefined && !text(value.pauseReason)) {
+      return false;
+    }
+
     if (value.workers !== undefined) {
-      if (!record(value.workers)) return false;
+      if (!record(value.workers)) {
+        return false;
+      }
+
       for (const kind of ["implement", "tests"] as const) {
-        if (value.workers[kind] !== undefined && !worker(value.workers[kind], kind)) return false;
+        if (
+          value.workers[kind] !== undefined &&
+          !worker(value.workers[kind], kind)
+        ) {
+          return false;
+        }
       }
     }
-    if (value.continuation !== undefined && (!worker(value.continuation) ||
-      !worker(value.continuation, value.stage === "implement" ? "implement" : "tests") ||
-      (value.stage !== "implement" && value.stage !== "fix-tests"))) return false;
-    if (!Array.isArray(value.history) || value.history.length > 12) return false;
-    for (const entry of value.history) {
-      if (!record(entry) || !stage(entry.stage) || reportError(entry.report, entry.stage)) return false;
+
+    if (
+      value.continuation !== undefined &&
+      (!worker(value.continuation) ||
+        !worker(
+          value.continuation,
+          value.stage === "implement" ? "implement" : "tests",
+        ) ||
+        (value.stage !== "implement" && value.stage !== "fix-tests"))
+    ) {
+      return false;
     }
+
+    if (!Array.isArray(value.history) || value.history.length > 12) {
+      return false;
+    }
+
+    for (const entry of value.history) {
+      if (
+        !record(entry) ||
+        !stage(entry.stage) ||
+        reportError(entry.report, entry.stage)
+      ) {
+        return false;
+      }
+    }
+
     return true;
   } catch {
     // Persisted data is untrusted; malformed values must not break session restoration.
@@ -288,23 +478,35 @@ const INSTRUCTIONS: Record<Stage, string> = {
 };
 
 export function stagePrompt(state: WorkflowState): string {
-  if (!stage(state.stage)) throw new Error("Unknown workflow stage.");
-  const changedPaths = new Set<string>();
-  for (const entry of state.history) {
-    for (const path of entry.report.files) changedPaths.add(path);
+  if (!stage(state.stage)) {
+    throw new Error("Unknown workflow stage.");
   }
-  const data = JSON.stringify({
-    task: state.task,
-    root: state.cwd,
-    baseCommit: state.baseCommit,
-    originalBranch: state.originalBranch,
-    attempt: state.attempt,
-    stage: state.stage,
-    feedback: state.feedback,
-    changedPaths: [...changedPaths],
-  }, null, 2).replace(/[<>&`]/g, function (character) {
+
+  const changedPaths = new Set<string>();
+
+  for (const entry of state.history) {
+    for (const path of entry.report.files) {
+      changedPaths.add(path);
+    }
+  }
+
+  const data = JSON.stringify(
+    {
+      task: state.task,
+      root: state.cwd,
+      baseCommit: state.baseCommit,
+      originalBranch: state.originalBranch,
+      attempt: state.attempt,
+      stage: state.stage,
+      feedback: state.feedback,
+      changedPaths: [...changedPaths],
+    },
+    null,
+    2,
+  ).replace(/[<>&`]/g, function (character) {
     return `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`;
   });
+
   return [
     state.continuation
       ? "WORKFLOW STAGE: Continue your earlier work and correct the review findings in the handoff. The current attempt and stage instructions supersede your earlier assignment. Inspect the current workspace; earlier conversation and claimed work are not evidence."
@@ -313,7 +515,9 @@ export function stagePrompt(state: WorkflowState): string {
     `<workflow-data format="json">\n${data}\n</workflow-data>`,
     `STAGE INSTRUCTIONS (${state.stage}):\n${INSTRUCTIONS[state.stage]}`,
     ...(state.stage === "review" || state.stage === "test-review"
-      ? ['On fail, classify the requested work with change: "correction" for errors in existing work, or "functionality" when implementing new functionality is needed. Mixed findings requiring new functionality use "functionality". Corrections return to the responsible worker; functionality starts a clean-context worker. Do not request unrelated scope expansion. On pass or blocked, omit change or use null.']
+      ? [
+          'On fail, classify the requested work with change: "correction" for errors in existing work, or "functionality" when implementing new functionality is needed. Mixed findings requiring new functionality use "functionality". Corrections return to the responsible worker; functionality starts a clean-context worker. Do not request unrelated scope expansion. On pass or blocked, omit change or use null.',
+        ]
       : []),
     state.stage === "publish"
       ? "Publish only as authorized above; do not run any later stage or merge."

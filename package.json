@@ -9,16 +9,31 @@
     "url": "https://github.com/awwit/omp-distributed-workflow.git"
   },
   "files": [
-    "index.ts",
-    "core.ts",
+    "src/index.ts",
+    "src/core.ts",
     "README.md",
     "LICENSE"
   ],
+  "dependencies": {
+    "@oh-my-pi/pi-coding-agent": "^19.8.6"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@tsconfig/node24": "^24.0.6",
+    "@types/node": "^24.19.5",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "eslint-plugin-prettier": "^5.5.7",
+    "lint-staged": "^17.7.1",
+    "prettier": "^3.10.3",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.77.0"
+  },
   "scripts": {
-    "test": "node --test tests/core.test.ts tests/adapter.test.mjs"
     "prepare": "node -e \"if (require('node:fs').existsSync('.git')) require('node:child_process').execFileSync('git', ['config', 'core.hooksPath', '.githooks'], { stdio: 'inherit' })\"",
+    "test": "node --test tests/core.test.ts tests/adapter.test.ts"
   },
   "omp": {
-    "extensions": ["./index.ts"]
+    "extensions": ["./src/index.ts"]
   }
 }
