@@ -16,6 +16,7 @@
   ],
   "scripts": {
     "test": "node --test tests/core.test.ts tests/adapter.test.mjs"
+    "prepare": "node -e \"if (require('node:fs').existsSync('.git')) require('node:child_process').execFileSync('git', ['config', 'core.hooksPath', '.githooks'], { stdio: 'inherit' })\"",
   },
   "omp": {
     "extensions": ["./index.ts"]
