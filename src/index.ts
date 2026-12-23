@@ -6,7 +6,6 @@ import {
   STATE_TYPE,
   STAGES,
   createWorkflow,
-  validateReport,
   advance,
   stagePrompt,
   isWorkflowState,
@@ -234,7 +233,8 @@ export default function workflow(pi: ExtensionAPI): void {
           state?.status === "running" &&
           !signal.aborted
         ) {
-          const snapshot = structuredClone(state);
+          // Coordinator updates replace state; the in-flight attempt can keep its reference.
+          const snapshot = state;
           const { role, model } = roleFor(ctx, snapshot.stage);
 
           const tools = [
@@ -357,9 +357,8 @@ export default function workflow(pi: ExtensionAPI): void {
             );
           }
 
-          // Native schema validation establishes the shape; core validation enforces stage semantics.
-          const report = result.structuredOutput.data as Report;
-          validateReport(state, report);
+          // Only publish the worker update if advance accepts the report.
+          let stageState = snapshot;
 
           if (
             snapshot.stage === "implement" ||
@@ -371,16 +370,16 @@ export default function workflow(pi: ExtensionAPI): void {
             const kind =
               snapshot.stage === "fix-tests" ? "tests" : snapshot.stage;
 
-            state = {
-              ...state,
+            stageState = {
+              ...snapshot,
               workers: {
-                ...state.workers,
+                ...snapshot.workers,
                 [kind]: { id, stage: continuation?.stage ?? snapshot.stage },
               },
             };
           }
 
-          state = advance(state, report);
+          state = advance(stageState, result.structuredOutput.data as Report);
           save(ctx);
         }
 
@@ -440,25 +439,27 @@ export default function workflow(pi: ExtensionAPI): void {
 
     owner = ctx.sessionManager.getSessionId();
     state = undefined;
-    let malformed = false;
 
-    for (const entry of ctx.sessionManager.getBranch()) {
-      if (entry.type !== "custom" || entry.customType !== STATE_TYPE) {
+    const branch = ctx.sessionManager.getBranch();
+
+    for (let index = branch.length - 1; index >= 0; --index) {
+      const entry = branch[index];
+
+      if (entry?.type !== "custom" || entry.customType !== STATE_TYPE) {
         continue;
       }
 
-      state = isWorkflowState(entry.data)
-        ? structuredClone(entry.data)
-        : undefined;
+      if (isWorkflowState(entry.data)) {
+        state = structuredClone(entry.data);
+      } else {
+        ctx.ui.notify(
+          "Invalid saved workflow state; automation disabled. Inspect local changes before starting again.",
+          "error",
+        );
+      }
 
-      malformed = !state;
-    }
-
-    if (malformed) {
-      ctx.ui.notify(
-        "Invalid saved workflow state; automation disabled. Inspect local changes before starting again.",
-        "error",
-      );
+      // An invalid newest snapshot must not fall back to an older workflow.
+      break;
     }
 
     if (active(state)) {

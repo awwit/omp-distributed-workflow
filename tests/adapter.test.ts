@@ -1062,6 +1062,7 @@ test("subprocess failure or invalid native structured output never advances", as
     assert.equal(h.latest()?.status, "paused");
     assert.equal(h.latest()?.stage, "implement");
     assert.equal(h.latest()?.history.length, 0);
+    assert.equal(h.latest()?.workers?.implement, undefined);
     assert.equal(h.calls.length, 1);
   }
 });
@@ -1129,6 +1130,27 @@ test("cancelled workflows remain cancelled on restoration without scheduling wor
   await restored.emit("session_start");
   assert.equal(restored.latest()?.status, "cancelled");
   assert.equal(restored.jobs.length, 0);
+});
+
+test("restoration uses the newest workflow entry even when earlier or unrelated entries disagree", async function () {
+  const h = await start();
+  await h.command("cancel");
+
+  const valid = h.branch.at(-1)!;
+  const malformed = { ...valid, data: { ...valid.data, task: " " } };
+  const unrelated = { ...valid, customType: "unrelated" };
+
+  const restored = host({ branch: [malformed, valid, unrelated] });
+  await restored.emit("session_start");
+  assert.deepEqual(restored.notifications, []);
+  await restored.command("status");
+  assert.match(restored.notifications.at(-1)!, /Stage: implement; cancelled/);
+
+  const rejected = host({ branch: [valid, malformed, unrelated] });
+  await rejected.emit("session_start");
+  assert.match(rejected.notifications.at(-1)!, /Invalid saved workflow state/);
+  await rejected.command("status");
+  assert.match(rejected.notifications.at(-1)!, /^No workflow\./);
 });
 
 test("restoration cancels the old run and late results cannot complete a resumed attempt", async function () {
