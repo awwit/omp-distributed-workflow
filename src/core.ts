@@ -225,7 +225,7 @@ export function createWorkflow(
     throw new Error("autoPublish must be a boolean.");
   }
 
-  const maxRetries = input.maxRetries === undefined ? 5 : input.maxRetries;
+  const maxRetries = input.maxRetries === undefined ? 3 : input.maxRetries;
 
   if (!Number.isInteger(maxRetries) || maxRetries < 1 || maxRetries > 20) {
     throw new Error("maxRetries must be an integer from 1 to 20.");

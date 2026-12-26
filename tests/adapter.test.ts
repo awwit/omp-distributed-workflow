@@ -521,6 +521,7 @@ test("test-review and fix-tests failures automatically route both repair kinds",
           if (data.stage === failingStage && !failed) {
             failed = true;
             report.verdict = "fail";
+            report.summary = "The empty-input case still fails.";
             report.findings = ["A reproducible defect remains"];
             report.repair = repair;
           }
@@ -532,9 +533,16 @@ test("test-review and fix-tests failures automatically route both repair kinds",
         return taskData(call.task).stage;
       });
       const failureIndex = stages.findIndex((stage) => stage === failingStage);
-      assert.equal(
-        stages[failureIndex + 1],
-        repair === "implementation" ? "implement" : "fix-tests",
+      const target = repair === "implementation" ? "implement" : "fix-tests";
+      assert.equal(stages[failureIndex + 1], target);
+      const heading =
+        failingStage === "test-review"
+          ? `Workflow review feedback: test-review → ${target}`
+          : `Workflow retry: fix-tests → ${target} (repair failures 1/3)`;
+      assert.ok(
+        h.notifications.includes(
+          `${heading}.\nThe empty-input case still fails.\nFinding: A reproducible defect remains`,
+        ),
       );
       assert.equal(h.latest()?.status, "awaiting-publish");
       assert.equal(
@@ -663,6 +671,15 @@ test("reviewers receive ready replies and counterarguments through unlimited fol
     assert.equal(responses, 8);
     assert.equal(h.latest()?.status, "awaiting-publish");
     assert.equal(h.latest()?.retries, 0);
+    assert.equal(
+      h.notifications.filter((text) =>
+        text.startsWith(`Workflow review feedback: ${stage} →`),
+      ).length,
+      8,
+    );
+    assert.ok(
+      !h.notifications.some((text) => text.startsWith("Workflow retry:")),
+    );
     const reviews = h.calls.filter(
       (call) => taskData(call.task).stage === stage,
     );
@@ -815,6 +832,30 @@ test("paused job results tell the parent that recovery belongs to the operator U
   );
   assert.equal(h.latest()?.stage, "implement");
   assert.equal(h.latest()?.status, "paused");
+});
+
+test("the workflow pauses on the third repair failure by default", async function () {
+  const h = await start({
+    result: function ({ report, result }) {
+      report.verdict = "fail";
+      report.summary = "Focused verification failed.";
+      report.findings = ["The empty-input regression persists."];
+      return result;
+    },
+  });
+  await h.drive();
+
+  assert.equal(h.calls.length, 3);
+  assert.deepEqual(
+    h.notifications
+      .filter((text) => text.startsWith("Workflow retry:"))
+      .map((text) => text.match(/repair failures \d\/3/)?.[0]),
+    ["repair failures 1/3", "repair failures 2/3"],
+  );
+  assert.match(
+    h.notifications.at(-1)!,
+    /Repair retry budget exhausted \(3\/3\): Focused verification failed/,
+  );
 });
 
 test("missing custom model roles use stage-specific built-in defaults", async function () {

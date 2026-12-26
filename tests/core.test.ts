@@ -62,6 +62,7 @@ test("creation captures the task and baseline with bounded retry settings", func
   assert.equal(state.stage, "implement");
   assert.equal(state.status, "running");
   assert.equal(state.retries, 0);
+  assert.equal(state.maxRetries, 3);
   assert.equal(state.autoPublish, false);
   assert.deepEqual(state.history, []);
   const uuid =

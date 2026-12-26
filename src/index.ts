@@ -88,12 +88,12 @@ const HELP = `/workflow start [--auto-publish] [task] — start from a clean Git
 /workflow roles — show stage model roles and fallbacks
 /workflow status — show stage, retries, and latest handoff
 /workflow pause — cancel the active subagent
-/workflow resume [feedback] — retry with a fresh subagent
+/workflow resume [feedback] — resume with a fresh subagent
 /workflow publish — approve the final commit, push, and PR/MR
 /workflow cancel — stop without reverting files
 Inspect stage agents and their saved transcripts with /hub or /subagents.
 Configure workflow-<stage> in omp modelRoles. Unassigned roles use task/slow/commit.
-Review exchanges have no round limit. Other repair failures pause after five; explicit resume renews an exhausted budget.`;
+Review feedback is not a retry and has no round limit. Other repair failures pause at the retry limit; explicit resume renews an exhausted budget.`;
 
 export default function workflow(pi: ExtensionAPI): void {
   let state: WorkflowState | undefined;
@@ -379,8 +379,22 @@ export default function workflow(pi: ExtensionAPI): void {
             };
           }
 
-          state = advance(stageState, result.structuredOutput.data as Report);
+          const report = result.structuredOutput.data as Report;
+          state = advance(stageState, report);
           save(ctx);
+
+          if (report.verdict === "fail" && state.status === "running") {
+            const retry = state.retries > snapshot.retries;
+            const transition = `${snapshot.stage} → ${state.stage}`;
+            const heading = retry
+              ? `Workflow retry: ${transition} (repair failures ${state.retries}/${state.maxRetries})`
+              : `Workflow review feedback: ${transition}`;
+
+            ctx.ui.notify(
+              `${heading}.\n${report.summary}\nFinding: ${report.findings[0]}`,
+              retry ? "warning" : "info",
+            );
+          }
         }
 
         if (generation !== run || !belongs(ctx)) {
