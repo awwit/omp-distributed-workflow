@@ -74,6 +74,9 @@ const NEXT_STAGE: Record<Stage, Stage> = {
   publish: "publish",
 };
 
+const PULL_REQUEST_PATH =
+  /\/(?:pull\/[1-9]\d*|-\/merge_requests\/[1-9]\d*)(?:\/|$)/;
+
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -97,13 +100,16 @@ function stringList(value: unknown): value is string[] {
     return false;
   }
 
-  for (let index = 0; index < value.length; ++index) {
-    if (!text(value[index], 2000)) {
-      return false;
-    }
-  }
+  return value.every((entry) => text(entry, 2000));
+}
 
-  return true;
+function boundedInteger(value: unknown, min: number, max: number): boolean {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= min &&
+    value <= max
+  );
 }
 
 function publicationUrl(value: unknown): boolean {
@@ -119,9 +125,7 @@ function publicationUrl(value: unknown): boolean {
       url.hostname.length > 0 &&
       url.username === "" &&
       url.password === "" &&
-      /\/(?:pull\/[1-9]\d*|-\/merge_requests\/[1-9]\d*)(?:\/|$)/.test(
-        url.pathname,
-      )
+      PULL_REQUEST_PATH.test(url.pathname)
     );
   } catch {
     return false;
@@ -227,7 +231,7 @@ export function createWorkflow(
 
   const maxRetries = input.maxRetries === undefined ? 3 : input.maxRetries;
 
-  if (!Number.isInteger(maxRetries) || maxRetries < 1 || maxRetries > 20) {
+  if (!boundedInteger(maxRetries, 1, 20)) {
     throw new Error("maxRetries must be an integer from 1 to 20.");
   }
 
@@ -414,19 +418,11 @@ export function isWorkflowState(value: unknown): value is WorkflowState {
       return false;
     }
 
-    if (
-      !Number.isInteger(value.maxRetries) ||
-      (value.maxRetries as number) < 1 ||
-      (value.maxRetries as number) > 20
-    ) {
+    if (!boundedInteger(value.maxRetries, 1, 20)) {
       return false;
     }
 
-    if (
-      !Number.isInteger(value.retries) ||
-      (value.retries as number) < 0 ||
-      (value.retries as number) > (value.maxRetries as number)
-    ) {
+    if (!boundedInteger(value.retries, 0, value.maxRetries as number)) {
       return false;
     }
 

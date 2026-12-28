@@ -73,7 +73,9 @@ interface BranchEntry {
 
 interface HostOptions {
   branch?: BranchEntry[];
+  emptyIdEntry?: BranchEntry;
   beforeGit?: () => void | Promise<void>;
+  root?: string;
   noHead?: boolean;
   dirty?: boolean;
   noArtifacts?: boolean;
@@ -170,16 +172,17 @@ function host(options: HostOptions = {}) {
       await options.beforeGit?.();
       if (options.noHead && args.includes("HEAD"))
         return { stdout: "", stderr: "No HEAD", code: 128, killed: false };
+      const root = options.root ?? "/repo";
       const stdout =
         args[0] === "symbolic-ref"
-          ? "main"
+          ? "main\n"
           : args[0] === "status"
             ? options.dirty
-              ? " M tracked.ts\n?? new.ts"
+              ? " M tracked.ts\n?? new.ts\n"
               : ""
-            : args.includes("--show-toplevel")
-              ? "/repo"
-              : "abc123";
+            : args.includes("HEAD")
+              ? `${root}\nabc123\n`
+              : `${root}\n`;
       return { stdout, stderr: "", code: 0, killed: false };
     },
     pi: {
@@ -260,6 +263,23 @@ function host(options: HostOptions = {}) {
       },
       getBranch: function () {
         return branch;
+      },
+      getLeafEntry() {
+        return this.getEntry(String(branch.length - 1));
+      },
+      getEntry(id: string) {
+        if (id === "") {
+          const entry = options.emptyIdEntry;
+          return entry && { ...entry, parentId: null };
+        }
+        const index = Number(id);
+        const entry = branch[index];
+        const parentId = index
+          ? String(index - 1)
+          : options.emptyIdEntry
+            ? ""
+            : null;
+        return entry && { ...entry, parentId };
       },
       ensureOnDisk: async function () {},
       getArtifactsDir: function () {
@@ -940,6 +960,19 @@ test("dirty worktrees, absent HEAD, active modes, and busy sessions refuse start
   }
 });
 
+test("start and resume preserve whitespace in Git worktree paths", async function () {
+  const root = "/repo with\nnewline ";
+  const h = await start({ root });
+  assert.equal(h.latest()?.cwd, root);
+  assert.equal(h.latest()?.baseCommit, "abc123");
+  assert.equal(h.latest()?.originalBranch, "main");
+
+  await h.command("pause");
+  await h.command("resume");
+  assert.equal(h.latest()?.status, "running");
+  assert.equal(h.latest()?.cwd, root);
+});
+
 test("omitted tasks use a form with editable auto-publication", async function () {
   for (const initial of [false, true]) {
     for (const autoPublish of [false, true]) {
@@ -1181,17 +1214,36 @@ test("restoration uses the newest workflow entry even when earlier or unrelated 
   const malformed = { ...valid, data: { ...valid.data, task: " " } };
   const unrelated = { ...valid, customType: "unrelated" };
 
-  const restored = host({ branch: [malformed, valid, unrelated] });
-  await restored.emit("session_start");
-  assert.deepEqual(restored.notifications, []);
-  await restored.command("status");
-  assert.match(restored.notifications.at(-1)!, /Stage: implement; cancelled/);
+  for (const tailLength of [1, 64]) {
+    const tail = Array.from({ length: tailLength }, () => unrelated);
+    const restored = host({ branch: [malformed, valid, ...tail] });
+    await restored.emit("session_start");
+    assert.deepEqual(restored.notifications, []);
+    await restored.command("status");
+    assert.match(restored.notifications.at(-1)!, /Stage: implement; cancelled/);
 
-  const rejected = host({ branch: [valid, malformed, unrelated] });
-  await rejected.emit("session_start");
-  assert.match(rejected.notifications.at(-1)!, /Invalid saved workflow state/);
-  await rejected.command("status");
-  assert.match(rejected.notifications.at(-1)!, /^No workflow\./);
+    const rejected = host({ branch: [valid, malformed, ...tail] });
+    await rejected.emit("session_start");
+    assert.match(
+      rejected.notifications.at(-1)!,
+      /Invalid saved workflow state/,
+    );
+    await rejected.command("status");
+    assert.match(rejected.notifications.at(-1)!, /^No workflow\./);
+  }
+});
+
+test("restoration does not follow an empty parent ID off the active branch", async function () {
+  const h = await start();
+  const snapshot = h.branch.at(-1)!;
+  const restored = host({
+    branch: [{ ...snapshot, customType: "unrelated" }],
+    emptyIdEntry: snapshot,
+  });
+
+  await restored.emit("session_start");
+  await restored.command("status");
+  assert.match(restored.notifications.at(-1)!, /^No workflow\./);
 });
 
 test("restoration cancels the old run and late results cannot complete a resumed attempt", async function () {

@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  SessionEntry,
+} from "@oh-my-pi/pi-coding-agent";
 
 import {
   STATE_TYPE,
@@ -94,6 +98,32 @@ const HELP = `/workflow start [--auto-publish] [task] — start from a clean Git
 Inspect stage agents and their saved transcripts with /hub or /subagents.
 Configure workflow-<stage> in omp modelRoles. Unassigned roles use task/slow/commit.
 Review feedback is not a retry and has no round limit. Other repair failures pause at the retry limit; explicit resume renews an exhausted budget.`;
+
+function isWorkflowEntry(entry: SessionEntry): entry is Extract<
+  SessionEntry,
+  { type: "custom" }
+> & {
+  customType: typeof STATE_TYPE;
+} {
+  return entry.type === "custom" && entry.customType === STATE_TYPE;
+}
+
+function latestWorkflowEntry(session: ExtensionContext["sessionManager"]) {
+  let entry = session.getLeafEntry();
+
+  // Recent snapshots don't need a full branch copy. Use the host's branch
+  // traversal for older snapshots rather than walking long histories by ID.
+  for (let scanned = 0; entry && scanned < 32; ++scanned) {
+    if (isWorkflowEntry(entry)) {
+      return entry;
+    }
+
+    // Match the host branch walker: an empty parent ID also ends the branch.
+    entry = entry.parentId ? session.getEntry(entry.parentId) : undefined;
+  }
+
+  return entry && session.getBranch().findLast(isWorkflowEntry);
+}
 
 export default function workflow(pi: ExtensionAPI): void {
   let state: WorkflowState | undefined;
@@ -454,15 +484,10 @@ export default function workflow(pi: ExtensionAPI): void {
     owner = ctx.sessionManager.getSessionId();
     state = undefined;
 
-    const branch = ctx.sessionManager.getBranch();
+    const entry = latestWorkflowEntry(ctx.sessionManager);
 
-    for (let index = branch.length - 1; index >= 0; --index) {
-      const entry = branch[index];
-
-      if (entry?.type !== "custom" || entry.customType !== STATE_TYPE) {
-        continue;
-      }
-
+    // An invalid newest snapshot must not fall back to an older workflow.
+    if (entry) {
       if (isWorkflowState(entry.data)) {
         state = structuredClone(entry.data);
       } else {
@@ -471,9 +496,6 @@ export default function workflow(pi: ExtensionAPI): void {
           "error",
         );
       }
-
-      // An invalid newest snapshot must not fall back to an older workflow.
-      break;
     }
 
     if (active(state)) {
@@ -526,7 +548,10 @@ export default function workflow(pi: ExtensionAPI): void {
       throw new Error(result.stderr.trim() || `git ${args[0]} failed`);
     }
 
-    return result.stdout.trim();
+    // Remove Git's final line terminator, not whitespace in worktree paths.
+    return result.stdout.endsWith("\n")
+      ? result.stdout.slice(0, -1)
+      : result.stdout;
   }
 
   pi.registerCommand("workflow", {
@@ -696,8 +721,16 @@ export default function workflow(pi: ExtensionAPI): void {
               if (!task) return;
               if (generation !== run || !belongs(ctx)) return;
 
-              const root = await git(ctx, ["rev-parse", "--show-toplevel"]);
-              const baseCommit = await git(ctx, ["rev-parse", "HEAD"]);
+              const baseline = await git(ctx, [
+                "rev-parse",
+                "--show-toplevel",
+                "--verify",
+                "HEAD",
+              ]);
+              // HEAD is the last line; the worktree path can contain newlines.
+              const separator = baseline.lastIndexOf("\n");
+              const root = baseline.slice(0, separator);
+              const baseCommit = baseline.slice(separator + 1);
               const originalBranch = await git(ctx, [
                 "symbolic-ref",
                 "--short",
