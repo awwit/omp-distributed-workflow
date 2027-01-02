@@ -13,6 +13,9 @@ import {
   advance,
   stagePrompt,
   isWorkflowState,
+  isReviewStage,
+  isTestRepairStage,
+  isWorkerStage,
   type WorkflowState,
   type Report,
   type Stage,
@@ -36,6 +39,42 @@ const READ_ONLY: Partial<Record<Stage, true>> = {
   "final-verify": true,
 };
 
+const BASE_TOOLS = [
+  "read",
+  "grep",
+  "glob",
+  "bash",
+  "eval",
+  "web_search",
+  "lsp",
+  "debug",
+  "wait",
+];
+
+// The agent spec every workflow stage spawns: one model role, no spawning,
+// no memory, and write tools only outside the read-only review stages.
+function stageAgent(stage: Stage, name: string, model: string) {
+  return {
+    name,
+    description: `Workflow ${stage}`,
+    systemPrompt:
+      "Complete only your assigned workflow stage. Follow its safety boundaries and return an evidence-backed structured report using yield. Never delegate. Continue earlier work only when the coordinator explicitly sends a peer handoff for a follow-up turn.",
+    model: [model],
+    tools: READ_ONLY[stage]
+      ? [...BASE_TOOLS]
+      : [...BASE_TOOLS, "write", "edit", "ast_edit"],
+    spawns: [],
+    memory: false,
+    source: "user" as const,
+  };
+}
+
+const STRING_LIST_SCHEMA = {
+  type: "array",
+  maxItems: 40,
+  items: { type: "string", minLength: 1, maxLength: 2000 },
+};
+
 const REPORT_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -44,18 +83,9 @@ const REPORT_SCHEMA = {
     attempt: { type: "string", minLength: 1 },
     verdict: { type: "string", enum: ["pass", "fail", "blocked"] },
     summary: { type: "string", minLength: 1, maxLength: 4000 },
-    ...Object.fromEntries(
-      ["findings", "checks", "files"].map(function (key) {
-        return [
-          key,
-          {
-            type: "array",
-            maxItems: 40,
-            items: { type: "string", minLength: 1, maxLength: 2000 },
-          },
-        ];
-      }),
-    ),
+    findings: STRING_LIST_SCHEMA,
+    checks: STRING_LIST_SCHEMA,
+    files: STRING_LIST_SCHEMA,
   },
 };
 
@@ -65,7 +95,7 @@ function reportSchema(stage: Stage) {
     properties: {
       ...REPORT_SCHEMA.properties,
       ...(stage === "publish" ? { prUrl: { type: "string" } } : null),
-      ...(stage === "review" || stage === "test-review"
+      ...(isReviewStage(stage)
         ? {
             change: {
               type: ["string", "null"],
@@ -73,7 +103,7 @@ function reportSchema(stage: Stage) {
             },
           }
         : null),
-      ...(stage === "test-review" || stage === "fix-tests"
+      ...(isTestRepairStage(stage)
         ? {
             repair: {
               type: ["string", "null"],
@@ -98,6 +128,27 @@ const HELP = `/workflow start [--auto-publish] [task] — start from a clean Git
 Inspect stage agents and their saved transcripts with /hub or /subagents.
 Configure workflow-<stage> in omp modelRoles. Unassigned roles use task/slow/commit.
 Review feedback is not a retry and has no round limit. Other repair failures pause at the retry limit; explicit resume renews an exhausted budget.`;
+
+// Static so the roles listing is built once, not on every /workflow roles call.
+const ROLES_HELP = STAGES.map(function (stage) {
+  return `${stage}: @workflow-${stage} (fallback ${FALLBACK_ROLES[stage]})`;
+}).join("\n");
+
+const WORKFLOW_COMMANDS = [
+  "start",
+  "roles",
+  "status",
+  "pause",
+  "resume",
+  "publish",
+  "cancel",
+  "help",
+] as const;
+
+// Precomputed so argument completions avoid re-allocating per keystroke.
+const WORKFLOW_COMPLETIONS = WORKFLOW_COMMANDS.map(function (value) {
+  return { value, label: value };
+});
 
 function isWorkflowEntry(entry: SessionEntry): entry is Extract<
   SessionEntry,
@@ -267,22 +318,6 @@ export default function workflow(pi: ExtensionAPI): void {
           const snapshot = state;
           const { role, model } = roleFor(ctx, snapshot.stage);
 
-          const tools = [
-            "read",
-            "grep",
-            "glob",
-            "bash",
-            "eval",
-            "web_search",
-            "lsp",
-            "debug",
-            "wait",
-          ];
-
-          if (!READ_ONLY[snapshot.stage]) {
-            tools.push("write", "edit", "ast_edit");
-          }
-
           ctx.ui.setStatus(
             "workflow",
             `workflow: ${snapshot.stage} · ${role} · running`,
@@ -294,17 +329,11 @@ export default function workflow(pi: ExtensionAPI): void {
             continuation?.id ??
             `Workflow-${snapshot.stage}-${snapshot.attempt}`;
 
-          const agent = {
-            name: `workflow-${continuation?.stage ?? snapshot.stage}`,
-            description: `Workflow ${snapshot.stage}`,
-            systemPrompt:
-              "Complete only your assigned workflow stage. Follow its safety boundaries and return an evidence-backed structured report using yield. Never delegate. Continue earlier work only when the coordinator explicitly sends a peer handoff for a follow-up turn.",
-            model: [model],
-            tools,
-            spawns: [],
-            memory: false,
-            source: "user" as const,
-          };
+          const agent = stageAgent(
+            snapshot.stage,
+            `workflow-${continuation?.stage ?? snapshot.stage}`,
+            model,
+          );
 
           const schema = {
             outputSchema: reportSchema(snapshot.stage),
@@ -390,21 +419,15 @@ export default function workflow(pi: ExtensionAPI): void {
           // Only publish the worker update if advance accepts the report.
           let stageState = snapshot;
 
-          if (
-            snapshot.stage === "implement" ||
-            snapshot.stage === "tests" ||
-            snapshot.stage === "fix-tests" ||
-            snapshot.stage === "review" ||
-            snapshot.stage === "test-review"
-          ) {
-            const kind =
-              snapshot.stage === "fix-tests" ? "tests" : snapshot.stage;
-
+          if (isWorkerStage(snapshot.stage)) {
             stageState = {
               ...snapshot,
               workers: {
                 ...snapshot.workers,
-                [kind]: { id, stage: continuation?.stage ?? snapshot.stage },
+                [snapshot.stage === "fix-tests" ? "tests" : snapshot.stage]: {
+                  id,
+                  stage: continuation?.stage ?? snapshot.stage,
+                },
               },
             };
           }
@@ -554,26 +577,172 @@ export default function workflow(pi: ExtensionAPI): void {
       : result.stdout;
   }
 
+  async function startWorkflow(
+    ctx: ExtensionContext,
+    rest: string,
+  ): Promise<void> {
+    if (active(state)) {
+      throw new Error(
+        "An unfinished workflow exists. Resume or cancel it first.",
+      );
+    }
+
+    let autoPublish =
+      rest === "--auto-publish" || rest.startsWith("--auto-publish ");
+
+    const inlineTask = autoPublish
+      ? rest.slice("--auto-publish".length).trim()
+      : rest;
+
+    starting = true;
+
+    const run = ++generation;
+
+    try {
+      let task = inlineTask;
+
+      if (!task) {
+        const result = await ctx.ui.formDialog?.(`<form>
+<label>Workflow task <textarea name="task"></textarea></label>
+<label><input type="checkbox" name="autoPublish" value="yes"${autoPublish ? " checked" : ""}> Auto-publish</label>
+</form>`);
+
+        if (!result) {
+          return;
+        }
+
+        // Hack for typechecking
+        const values = result as unknown as (typeof result)["data"];
+
+        task = typeof values.task === "string" ? values.task.trim() : "";
+
+        autoPublish =
+          Array.isArray(values.autoPublish) &&
+          values.autoPublish.includes("yes");
+      }
+
+      if (!task) return;
+      if (generation !== run || !belongs(ctx)) return;
+
+      const baseline = await git(ctx, [
+        "rev-parse",
+        "--show-toplevel",
+        "--verify",
+        "HEAD",
+      ]);
+      // HEAD is the last line; the worktree path can contain newlines.
+      const separator = baseline.lastIndexOf("\n");
+      const root = baseline.slice(0, separator);
+      const baseCommit = baseline.slice(separator + 1);
+
+      const originalBranch = await git(ctx, [
+        "symbolic-ref",
+        "--short",
+        "HEAD",
+      ]);
+
+      if (
+        await git(ctx, ["status", "--porcelain=v1", "--untracked-files=normal"])
+      ) {
+        throw new Error(
+          "Start requires a clean Git worktree, including the index and untracked files. Commit/stash existing work yourself first; nothing was changed.",
+        );
+      }
+
+      if (
+        generation !== run ||
+        !belongs(ctx) ||
+        !ctx.isIdle() ||
+        ctx.hasPendingMessages()
+      ) {
+        throw new Error(
+          "Session changed or start was cancelled; retry from the idle target session.",
+        );
+      }
+
+      state = createWorkflow({
+        task,
+        cwd: root,
+        baseCommit,
+        originalBranch,
+        autoPublish,
+      });
+
+      dispatch(ctx);
+    } finally {
+      starting = false;
+    }
+  }
+
+  async function resumeOrPublish(
+    ctx: ExtensionContext,
+    command: "resume" | "publish",
+    rest: string,
+  ): Promise<void> {
+    if (!active(state)) {
+      throw new Error("No unfinished workflow. Use /workflow start <task>.");
+    }
+
+    if (command === "publish") {
+      if (state.status !== "awaiting-publish") {
+        throw new Error(
+          "Publication is allowed only after final verification passes.",
+        );
+      }
+    } else if (state.status !== "paused") {
+      throw new Error(
+        "Only a paused workflow can resume. Use /workflow publish at the publication gate.",
+      );
+    }
+
+    if (rest.length > 4000) {
+      throw new Error("Resume feedback must be at most 4000 characters.");
+    }
+
+    const run = generation;
+
+    if ((await git(ctx, ["rev-parse", "--show-toplevel"])) !== state.cwd) {
+      throw new Error("Resume in the workflow's original repository.");
+    }
+
+    if (run !== generation || !belongs(ctx)) {
+      throw new Error("Session changed while resuming.");
+    }
+
+    const stage =
+      command === "resume" && state.stage === "publish"
+        ? "final-verify"
+        : state.stage;
+
+    state = {
+      ...state,
+      stage,
+      status: "running",
+      attempt: randomUUID(),
+      pauseReason: undefined,
+      continuation: undefined,
+      workers: state.workers
+        ? {
+            implement: state.workers.implement,
+            tests: state.workers.tests,
+          }
+        : undefined,
+      retries: state.retries >= state.maxRetries ? 0 : state.retries,
+      feedback: rest
+        ? `${state.feedback}\nOperator feedback: ${rest}`.slice(-16000)
+        : state.feedback,
+    };
+
+    dispatch(ctx);
+  }
+
   pi.registerCommand("workflow", {
     description:
       "Automate implementation, reviews, verification, tests, and PR with role-based subagents",
     getArgumentCompletions(prefix) {
-      return [
-        "start",
-        "roles",
-        "status",
-        "pause",
-        "resume",
-        "publish",
-        "cancel",
-        "help",
-      ]
-        .filter(function (value) {
-          return value.startsWith(prefix);
-        })
-        .map(function (value) {
-          return { value, label: value };
-        });
+      return WORKFLOW_COMPLETIONS.filter(function (completion) {
+        return completion.value.startsWith(prefix);
+      });
     },
     async handler(args, ctx) {
       if (ctx.agent.kind !== "main") {
@@ -598,12 +767,7 @@ export default function workflow(pi: ExtensionAPI): void {
           }
 
           case "roles": {
-            return ctx.ui.notify(
-              STAGES.map(function (stage) {
-                return `${stage}: @workflow-${stage} (fallback ${FALLBACK_ROLES[stage]})`;
-              }).join("\n"),
-              "info",
-            );
+            return ctx.ui.notify(ROLES_HELP, "info");
           }
 
           case "status": {
@@ -675,179 +839,12 @@ export default function workflow(pi: ExtensionAPI): void {
           );
         }
 
-        switch (command) {
-          case "start": {
-            if (active(state)) {
-              throw new Error(
-                "An unfinished workflow exists. Resume or cancel it first.",
-              );
-            }
-
-            let autoPublish =
-              rest === "--auto-publish" || rest.startsWith("--auto-publish ");
-
-            const inlineTask = autoPublish
-              ? rest.slice("--auto-publish".length).trim()
-              : rest;
-
-            starting = true;
-
-            const run = ++generation;
-
-            try {
-              let task = inlineTask;
-
-              if (!task) {
-                const result = await ctx.ui.formDialog?.(`<form>
-<label>Workflow task <textarea name="task"></textarea></label>
-<label><input type="checkbox" name="autoPublish" value="yes"${autoPublish ? " checked" : ""}> Auto-publish</label>
-</form>`);
-
-                if (!result) {
-                  return;
-                }
-
-                // Hack for typechecking
-                const values = result as unknown as (typeof result)["data"];
-
-                task =
-                  typeof values.task === "string" ? values.task.trim() : "";
-
-                autoPublish =
-                  Array.isArray(values.autoPublish) &&
-                  values.autoPublish.includes("yes");
-              }
-
-              if (!task) return;
-              if (generation !== run || !belongs(ctx)) return;
-
-              const baseline = await git(ctx, [
-                "rev-parse",
-                "--show-toplevel",
-                "--verify",
-                "HEAD",
-              ]);
-              // HEAD is the last line; the worktree path can contain newlines.
-              const separator = baseline.lastIndexOf("\n");
-              const root = baseline.slice(0, separator);
-              const baseCommit = baseline.slice(separator + 1);
-              const originalBranch = await git(ctx, [
-                "symbolic-ref",
-                "--short",
-                "HEAD",
-              ]);
-
-              if (
-                await git(ctx, [
-                  "status",
-                  "--porcelain=v1",
-                  "--untracked-files=normal",
-                ])
-              ) {
-                throw new Error(
-                  "Start requires a clean Git worktree, including the index and untracked files. Commit/stash existing work yourself first; nothing was changed.",
-                );
-              }
-
-              if (
-                generation !== run ||
-                !belongs(ctx) ||
-                !ctx.isIdle() ||
-                ctx.hasPendingMessages()
-              ) {
-                throw new Error(
-                  "Session changed or start was cancelled; retry from the idle target session.",
-                );
-              }
-
-              state = createWorkflow({
-                task,
-                cwd: root,
-                baseCommit,
-                originalBranch,
-                autoPublish,
-              });
-
-              dispatch(ctx);
-            } finally {
-              starting = false;
-            }
-
-            return;
-          }
-
-          case "publish": {
-            if (!active(state)) {
-              throw new Error(
-                "No unfinished workflow. Use /workflow start <task>.",
-              );
-            }
-
-            if (state.status !== "awaiting-publish") {
-              throw new Error(
-                "Publication is allowed only after final verification passes.",
-              );
-            }
-
-            break;
-          }
-
-          case "resume": {
-            if (!active(state)) {
-              throw new Error(
-                "No unfinished workflow. Use /workflow start <task>.",
-              );
-            }
-
-            if (state.status !== "paused") {
-              throw new Error(
-                "Only a paused workflow can resume. Use /workflow publish at the publication gate.",
-              );
-            }
-
-            break;
-          }
+        if (command === "start") {
+          await startWorkflow(ctx, rest);
+          return;
         }
 
-        if (rest.length > 4000) {
-          throw new Error("Resume feedback must be at most 4000 characters.");
-        }
-
-        const run = generation;
-
-        if ((await git(ctx, ["rev-parse", "--show-toplevel"])) !== state.cwd) {
-          throw new Error("Resume in the workflow's original repository.");
-        }
-
-        if (run !== generation || !belongs(ctx)) {
-          throw new Error("Session changed while resuming.");
-        }
-
-        const stage =
-          command === "resume" && state.stage === "publish"
-            ? "final-verify"
-            : state.stage;
-
-        state = {
-          ...state,
-          stage,
-          status: "running",
-          attempt: randomUUID(),
-          pauseReason: undefined,
-          continuation: undefined,
-          workers: state.workers
-            ? {
-                implement: state.workers.implement,
-                tests: state.workers.tests,
-              }
-            : undefined,
-          retries: state.retries >= state.maxRetries ? 0 : state.retries,
-          feedback: rest
-            ? `${state.feedback}\nOperator feedback: ${rest}`.slice(-16000)
-            : state.feedback,
-        };
-
-        dispatch(ctx);
+        await resumeOrPublish(ctx, command, rest);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
 

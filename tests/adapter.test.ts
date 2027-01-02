@@ -1233,6 +1233,32 @@ test("restoration uses the newest workflow entry even when earlier or unrelated 
   }
 });
 
+test("restoration rejects malformed statuses instead of making them resumable", async function () {
+  const h = await start();
+  const snapshot = h.branch.at(-1)!;
+
+  for (const status of [["done"], "constructor"]) {
+    const restored = host({
+      branch: [
+        {
+          ...snapshot,
+          data: {
+            ...snapshot.data,
+            status: status as unknown as WorkflowState["status"],
+          },
+        },
+      ],
+    });
+    await restored.emit("session_start");
+    assert.match(
+      restored.notifications.at(-1)!,
+      /Invalid saved workflow state/,
+    );
+    await restored.command("resume");
+    assert.match(restored.notifications.at(-1)!, /No unfinished workflow/);
+  }
+});
+
 test("restoration does not follow an empty parent ID off the active branch", async function () {
   const h = await start();
   const snapshot = h.branch.at(-1)!;

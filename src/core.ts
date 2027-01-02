@@ -15,6 +15,9 @@ export const STAGES = [
 
 export type Stage = (typeof STAGES)[number];
 
+// O(1) stage membership for validation and prompt hot paths.
+const STAGE_NAMES: Set<string> = new Set<string>(STAGES);
+
 export interface Report {
   attempt: string;
   verdict: "pass" | "fail" | "blocked";
@@ -27,9 +30,14 @@ export interface Report {
   change?: "correction" | "functionality" | null;
 }
 
+/** The worker slot that persists one stage agent across review exchanges. */
+type WorkerSlot = "implement" | "tests" | "review" | "test-review";
+
+type WorkerStage = WorkerSlot | "fix-tests";
+
 interface Worker {
   id: string;
-  stage: "implement" | "tests" | "fix-tests" | "review" | "test-review";
+  stage: WorkerStage;
 }
 
 export interface WorkflowState {
@@ -50,9 +58,7 @@ export interface WorkflowState {
   testReviewResponse?: string | null;
   history: { stage: Stage; report: Report }[];
   pauseReason?: string;
-  workers?: Partial<
-    Record<"implement" | "tests" | "review" | "test-review", Worker>
-  >;
+  workers?: Partial<Record<WorkerSlot, Worker>>;
   continuation?: Worker;
 }
 
@@ -74,6 +80,30 @@ const NEXT_STAGE: Record<Stage, Stage> = {
   publish: "publish",
 };
 
+// The worker slot that persists (and may resume) for each workflow stage.
+// Stages outside this map never retain a peer worker.
+const WORKER_SLOTS: Partial<Record<Stage, WorkerSlot>> = {
+  implement: "implement",
+  tests: "tests",
+  "fix-tests": "tests",
+  review: "review",
+  "test-review": "test-review",
+};
+
+export function isReviewStage(stage: Stage): stage is "review" | "test-review" {
+  return stage === "review" || stage === "test-review";
+}
+
+export function isTestRepairStage(
+  stage: Stage,
+): stage is "test-review" | "fix-tests" {
+  return stage === "test-review" || stage === "fix-tests";
+}
+
+export function isWorkerStage(stage: Stage): stage is WorkerStage {
+  return WORKER_SLOTS[stage] !== undefined;
+}
+
 const PULL_REQUEST_PATH =
   /\/(?:pull\/[1-9]\d*|-\/merge_requests\/[1-9]\d*)(?:\/|$)/;
 
@@ -90,9 +120,7 @@ function text(value: unknown, maximum = Infinity): value is string {
 }
 
 function stage(value: unknown): value is Stage {
-  return (
-    typeof value === "string" && (STAGES as readonly string[]).includes(value)
-  );
+  return typeof value === "string" && STAGE_NAMES.has(value);
 }
 
 function stringList(value: unknown): value is string[] {
@@ -103,7 +131,11 @@ function stringList(value: unknown): value is string[] {
   return value.every((entry) => text(entry, 2000));
 }
 
-function boundedInteger(value: unknown, min: number, max: number): boolean {
+function boundedInteger(
+  value: unknown,
+  min: number,
+  max: number,
+): value is number {
   return (
     typeof value === "number" &&
     Number.isInteger(value) &&
@@ -132,6 +164,8 @@ function publicationUrl(value: unknown): boolean {
   }
 }
 
+const REPORT_LIST_FIELDS = ["findings", "checks", "files"] as const;
+
 function reportError(value: unknown, reportStage: Stage): string {
   if (!record(value)) {
     return "Report must be an object.";
@@ -153,7 +187,7 @@ function reportError(value: unknown, reportStage: Stage): string {
     return "Report summary must contain 1..4000 characters.";
   }
 
-  for (const field of ["findings", "checks", "files"] as const) {
+  for (const field of REPORT_LIST_FIELDS) {
     if (!stringList(value[field])) {
       return `Report ${field} must contain at most 40 nonempty strings of at most 2000 characters each.`;
     }
@@ -168,7 +202,7 @@ function reportError(value: unknown, reportStage: Stage): string {
     value.repair !== null &&
     ((value.repair !== "implementation" && value.repair !== "tests") ||
       value.verdict !== "fail" ||
-      (reportStage !== "test-review" && reportStage !== "fix-tests"))
+      !isTestRepairStage(reportStage))
   ) {
     return "repair is allowed only on failing test-review/fix-tests reports and must be implementation or tests.";
   }
@@ -178,7 +212,7 @@ function reportError(value: unknown, reportStage: Stage): string {
     value.change !== null &&
     ((value.change !== "correction" && value.change !== "functionality") ||
       value.verdict !== "fail" ||
-      (reportStage !== "review" && reportStage !== "test-review"))
+      !isReviewStage(reportStage))
   ) {
     return "change is allowed only on failing review/test-review reports and must be correction or functionality.";
   }
@@ -292,6 +326,73 @@ function reportFeedback(report: Report): string {
   ].join("\n\n");
 }
 
+function applyBlockedReport(next: WorkflowState, report: Report): void {
+  next.status = "paused";
+  next.pauseReason = `Blocked: ${report.summary}`;
+}
+
+function applyPassedReport(next: WorkflowState, state: WorkflowState): void {
+  next.stage = NEXT_STAGE[state.stage];
+
+  if (state.stage === "implement" && state.testReviewResponse === null) {
+    next.testReviewResponse = next.feedback;
+  }
+
+  if (isReviewStage(next.stage)) {
+    next.continuation = state.workers?.[next.stage];
+  }
+
+  if (next.stage === "test-review" && next.testReviewResponse) {
+    next.feedback += `\n\nEarlier implementation response to test review:\n${next.testReviewResponse}`;
+    next.testReviewResponse = undefined;
+  }
+
+  if (state.stage === "publish") {
+    next.status = "done";
+  } else if (state.stage === "final-verify" && !state.autoPublish) {
+    next.status = "awaiting-publish";
+  } else {
+    next.status = "running";
+  }
+}
+
+function applyFailedReport(
+  next: WorkflowState,
+  state: WorkflowState,
+  report: Report,
+): void {
+  if (state.stage === "publish") {
+    next.status = "paused";
+    next.pauseReason = `Publication failed; explicit intervention is required before retrying: ${report.summary}`;
+    return;
+  }
+
+  const testRepair = isTestRepairStage(state.stage);
+
+  next.stage =
+    testRepair && report.repair !== "implementation"
+      ? "fix-tests"
+      : "implement";
+
+  if (testRepair && next.stage === "implement") {
+    next.testReviewResponse = null;
+  }
+
+  if (state.stage === "review" || state.stage === "test-review") {
+    next.continuation =
+      state.workers?.[next.stage === "implement" ? "implement" : "tests"];
+  }
+
+  const review = isReviewStage(state.stage);
+  next.retries = state.retries + (review ? 0 : 1);
+  next.status =
+    !review && next.retries >= state.maxRetries ? "paused" : "running";
+
+  if (next.status === "paused") {
+    next.pauseReason = `Repair retry budget exhausted (${next.retries}/${state.maxRetries}): ${report.summary}`;
+  }
+}
+
 export function advance(state: WorkflowState, report: Report): WorkflowState {
   validateReport(state, report);
 
@@ -308,70 +409,17 @@ export function advance(state: WorkflowState, report: Report): WorkflowState {
   };
 
   if (report.verdict === "blocked") {
-    next.status = "paused";
-    next.pauseReason = `Blocked: ${report.summary}`;
+    applyBlockedReport(next, report);
   } else if (report.verdict === "pass") {
-    next.stage = NEXT_STAGE[state.stage];
-
-    if (state.stage === "implement" && state.testReviewResponse === null) {
-      next.testReviewResponse = next.feedback;
-    }
-
-    if (next.stage === "review" || next.stage === "test-review") {
-      next.continuation = state.workers?.[next.stage];
-    }
-
-    if (next.stage === "test-review" && next.testReviewResponse) {
-      next.feedback += `\n\nEarlier implementation response to test review:\n${next.testReviewResponse}`;
-      next.testReviewResponse = undefined;
-    }
-
-    if (state.stage === "publish") {
-      next.status = "done";
-    } else if (state.stage === "final-verify" && !state.autoPublish) {
-      next.status = "awaiting-publish";
-    } else {
-      next.status = "running";
-    }
-  } else if (state.stage === "publish") {
-    next.status = "paused";
-    next.pauseReason = `Publication failed; explicit intervention is required before retrying: ${report.summary}`;
+    applyPassedReport(next, state);
   } else {
-    next.stage =
-      (state.stage === "test-review" || state.stage === "fix-tests") &&
-      report.repair !== "implementation"
-        ? "fix-tests"
-        : "implement";
-
-    if (
-      (state.stage === "test-review" || state.stage === "fix-tests") &&
-      next.stage === "implement"
-    ) {
-      next.testReviewResponse = null;
-    }
-
-    if (state.stage === "review" || state.stage === "test-review") {
-      next.continuation =
-        state.workers?.[next.stage === "implement" ? "implement" : "tests"];
-    }
-
-    const review = state.stage === "review" || state.stage === "test-review";
-    next.retries = state.retries + (review ? 0 : 1);
-    next.status =
-      !review && next.retries >= state.maxRetries ? "paused" : "running";
-
-    if (next.status === "paused") {
-      next.pauseReason = `Repair retry budget exhausted (${next.retries}/${state.maxRetries}): ${report.summary}`;
-    }
+    applyFailedReport(next, state, report);
   }
 
   return next;
 }
 
-function worker(
-  value: unknown,
-  kind: "implement" | "tests" | "review" | "test-review",
-): value is Worker {
+function worker(value: unknown, kind: WorkerSlot): value is Worker {
   return (
     record(value) &&
     text(value.id) &&
@@ -381,48 +429,121 @@ function worker(
   );
 }
 
+const REQUIRED_TEXT_FIELDS = [
+  "id",
+  "task",
+  "cwd",
+  "baseCommit",
+  "originalBranch",
+  "attempt",
+] as const;
+
+const WORKER_KINDS = ["implement", "tests", "review", "test-review"] as const;
+
+const VALID_STATUSES = new Set([
+  "running",
+  "paused",
+  "awaiting-publish",
+  "done",
+  "cancelled",
+]);
+
+function hasValidStatus(value: Record<string, unknown>): boolean {
+  const status = value.status;
+
+  if (typeof status !== "string" || !VALID_STATUSES.has(status)) {
+    return false;
+  }
+
+  if (
+    (status === "awaiting-publish" || status === "done") &&
+    value.stage !== "publish"
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+function hasValidWorkers(value: Record<string, unknown>): boolean {
+  const workers = value.workers;
+
+  if (workers === undefined) {
+    return true;
+  }
+
+  if (!record(workers)) {
+    return false;
+  }
+
+  for (const kind of WORKER_KINDS) {
+    const candidate = workers[kind];
+    if (candidate !== undefined && !worker(candidate, kind)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function hasValidContinuation(value: Record<string, unknown>): boolean {
+  const continuation = value.continuation;
+
+  if (continuation === undefined) {
+    return true;
+  }
+
+  const stage = value.stage as Stage;
+  // The tests stage hands its worker off through fix-tests and never
+  // resumes a peer of its own.
+  const slot = stage === "tests" ? undefined : WORKER_SLOTS[stage];
+
+  return slot !== undefined && worker(continuation, slot);
+}
+
+function hasValidHistory(value: Record<string, unknown>): boolean {
+  const history = value.history;
+
+  if (!Array.isArray(history) || history.length > 12) {
+    return false;
+  }
+
+  for (const entry of history) {
+    if (
+      !record(entry) ||
+      !stage(entry.stage) ||
+      reportError(entry.report, entry.stage)
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export function isWorkflowState(value: unknown): value is WorkflowState {
   try {
     if (!record(value) || value.version !== 1 || !stage(value.stage)) {
       return false;
     }
 
-    for (const key of [
-      "id",
-      "task",
-      "cwd",
-      "baseCommit",
-      "originalBranch",
-      "attempt",
-    ] as const) {
+    for (const key of REQUIRED_TEXT_FIELDS) {
       if (!text(value[key])) {
         return false;
       }
     }
 
-    switch (value.status as string) {
-      case "running":
-      case "paused":
-      case "awaiting-publish":
-      case "done":
-      case "cancelled":
-        break;
-      default:
-        return false;
-    }
-
-    if (
-      (value.status === "awaiting-publish" || value.status === "done") &&
-      value.stage !== "publish"
-    ) {
+    if (!hasValidStatus(value)) {
       return false;
     }
 
-    if (!boundedInteger(value.maxRetries, 1, 20)) {
+    const maxRetries = value.maxRetries;
+
+    if (!boundedInteger(maxRetries, 1, 20)) {
       return false;
     }
 
-    if (!boundedInteger(value.retries, 0, value.maxRetries as number)) {
+    if (!boundedInteger(value.retries, 0, maxRetries)) {
       return false;
     }
 
@@ -445,53 +566,16 @@ export function isWorkflowState(value: unknown): value is WorkflowState {
       return false;
     }
 
-    if (value.workers !== undefined) {
-      if (!record(value.workers)) {
-        return false;
-      }
-
-      for (const kind of [
-        "implement",
-        "tests",
-        "review",
-        "test-review",
-      ] as const) {
-        if (
-          value.workers[kind] !== undefined &&
-          !worker(value.workers[kind], kind)
-        ) {
-          return false;
-        }
-      }
-    }
-
-    if (value.continuation !== undefined) {
-      if (
-        (value.stage !== "implement" &&
-          value.stage !== "fix-tests" &&
-          value.stage !== "review" &&
-          value.stage !== "test-review") ||
-        !worker(
-          value.continuation,
-          value.stage === "fix-tests" ? "tests" : value.stage,
-        )
-      ) {
-        return false;
-      }
-    }
-
-    if (!Array.isArray(value.history) || value.history.length > 12) {
+    if (!hasValidWorkers(value)) {
       return false;
     }
 
-    for (const entry of value.history) {
-      if (
-        !record(entry) ||
-        !stage(entry.stage) ||
-        reportError(entry.report, entry.stage)
-      ) {
-        return false;
-      }
+    if (!hasValidContinuation(value)) {
+      return false;
+    }
+
+    if (!hasValidHistory(value)) {
+      return false;
     }
 
     return true;
@@ -510,6 +594,15 @@ const INSTRUCTIONS: Record<Stage, string> = {
   "fix-tests": `Repair test findings only, then actually rerun the affected tests and scoped relevant caller checks. Keep tests deterministic, isolated, and meaningful; do not delete, skip, weaken, or narrow tests merely to obtain a pass. Do not change production code. If a genuine production issue prevents correct tests from passing, report fail with repair: "implementation" and the production evidence so implementation repairs it and repeats all gates; do not silently work around it. Record actual commands and observed outcomes.`,
   "final-verify": `Act as an independent, read-only final verifier after implementation and test review. Independently inspect the complete base...workspace diff, including staged, unstaged, and untracked files. Actually run scoped local checks of production behavior, new/affected tests, affected callers, and any UI surface (exercise the UI when applicable). Confirm the original task is complete and no unresolved findings remain. Do not edit source, tests, or configuration or delegate to agents. Report production issues as fail so they return to implementation; report unavailable prerequisites as blocked. Record actual commands/actions and observed outcomes, not handoff claims.`,
   publish: `Publication is authorized only in this stage. Inspect the workspace and diff against the recorded base before publishing. Use a dedicated feature branch; never push the original branch or any default branch. Create/switch to a dedicated branch safely if needed, without discarding changes. Commit only task-related changes using the eval commit namespace (await commit.draft(), optionally draft.only(...taskPaths), then await draft.commit(subject, body)); do not use git add/git commit, broad staging, amend, force pushes, reset, or merge. Preserve unrelated edits. Never include secrets, credentials, generated junk, or unrelated changes. Push only the dedicated feature branch without force. Use gh or glab CLI with existing authentication to create or reuse the appropriate PR/MR, verify its actual HTTPS URL and intended branch/base, and include that URL as prUrl in a passing report. Do not merge the PR/MR. If safe selective publication, CLI/authentication, the remote, or URL verification is unavailable, report blocked; never invent a PR/MR or URL. Publication failure will pause rather than retry automatically.`,
+};
+
+// Unicode-escape the characters that could break out of the workflow-data
+// element or be read as markup in the prompt.
+const PROMPT_ESCAPES: Record<string, string> = {
+  "<": "\\u003c",
+  ">": "\\u003e",
+  "&": "\\u0026",
+  "`": "\\u0060",
 };
 
 export function stagePrompt(state: WorkflowState): string {
@@ -539,7 +632,7 @@ export function stagePrompt(state: WorkflowState): string {
     null,
     2,
   ).replace(/[<>&`]/g, function (character) {
-    return `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`;
+    return PROMPT_ESCAPES[character];
   });
 
   const list: string[] = [
